@@ -25,11 +25,10 @@ permissions:
 
 jobs:
   review:
-    # Run only when: the comment is on a PR (not a plain issue), it contains the
-    # trigger phrase, and the commenter is trusted (so randoms can't spend quota).
+    # Run only on PR comments (not plain issues) from a trusted commenter. The
+    # trigger phrase itself is matched case-insensitively in the gate step below.
     if: >
       github.event.issue.pull_request &&
-      contains(github.event.comment.body, '@waer review') &&
       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
     runs-on: ubuntu-latest
     env:
@@ -42,17 +41,33 @@ jobs:
       # Cap by LINES (not bytes) so we never split a UTF-8 char or a hunk mid-line.
       MAX_DIFF_LINES: "3000"
     steps:
+      - name: Check trigger phrase
+        id: gate
+        env:
+          BODY: ${{ github.event.comment.body }}
+        run: |
+          # Case-insensitive match for "@waer review" (so "@WAER review" works too).
+          if printf '%s' "$BODY" | grep -iqE '@waer[[:space:]]+review'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Comment did not contain the trigger phrase; skipping."
+          fi
+
       - name: Acknowledge the request
+        if: steps.gate.outputs.run == 'true'
         run: |
           # 👀 on the triggering comment so the requester knows it's running.
           gh api -X POST "repos/$REPO/issues/comments/$TRIGGER_COMMENT_ID/reactions" \
             -f content=eyes >/dev/null 2>&1 || true
 
       - name: Install Claude Code CLI
+        if: steps.gate.outputs.run == 'true'
         run: npm install -g @anthropic-ai/claude-code
 
       - name: Collect PR diff
         id: diff
+        if: steps.gate.outputs.run == 'true'
         run: |
           set -euo pipefail
           # gh pr diff pulls the PR diff via the API — no checkout/git history needed.
