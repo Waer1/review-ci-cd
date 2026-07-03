@@ -117,23 +117,38 @@ jobs:
           the review reflects the real impact of the change, not the diff alone.
           Do NOT modify, stage, or commit any files.
 
+          FIRST, if the repo has CLAUDE.md (at any level) or a root REVIEW.md, read
+          them and follow their conventions. REVIEW.md is review-specific guidance
+          and OVERRIDES the defaults below (severity rules, nit budget, files to
+          skip, when to request changes).
+
           Return ONLY a JSON object (no prose, no markdown fences) of the form:
           {
+            "verdict": "approve" | "request_changes" | "comment",
             "summary": "one short paragraph on the overall change",
             "comments": [
-              {"path": "relative/file/path", "line": 12, "body": "the review note"}
+              {"path": "relative/file/path", "line": 12,
+               "severity": "important" | "nit" | "pre_existing",
+               "confidence": "high" | "medium" | "low",
+               "body": "the review note, with a concrete fix"}
             ]
           }
-          Rules for each comment:
+          Rules:
           - "path" must match the file path exactly as it appears after "+++ b/".
           - "line" must be a line number in the NEW version of the file that appears
             in the diff as an added (+) or unchanged (context) line. NEVER use a line
             absent from the diff, and never a deleted (-) line. (Findings about code
             outside the diff go in the summary, not as an inline comment.)
-          - One finding per comment, anchored to the single most relevant line.
-          - Cover bugs, logic errors, edge cases, security, and performance.
-          - Be concise and specific. If the change looks solid, return an empty
-            "comments" array and say so in "summary".'
+          - "severity": "important" = a correctness, security, or data-loss bug;
+            "nit" = style/naming/minor preference; "pre_existing" = a problem this
+            PR did not introduce.
+          - "confidence": how sure you are the finding is real and correct.
+          - Deduplicate: never report the same issue on the same line twice.
+          - Nit budget: at most 5 "nit" comments; summarize any extras in "summary".
+          - "verdict": "request_changes" if there is >=1 "important" finding,
+            "approve" if the change is clean, otherwise "comment".
+          - Be concise (1-3 sentences per comment) and specific. If the change looks
+            solid, return an empty "comments" array and say so in "summary".'
 
           # Read-only allowlist: file inspection + git history, but no Edit/Write and
           # no arbitrary Bash. Default permission mode denies anything not listed, so
@@ -166,6 +181,7 @@ jobs:
               return {}
 
           data = parse(raw)
+          verdict = str(data.get('verdict', 'comment')).strip().lower()
           summary = (data.get('summary') or '').strip()
           comments = data.get('comments') or []
 
@@ -187,30 +203,72 @@ jobs:
                   valid[path].add(newln); newln += 1
 
           MARKER = os.environ.get('MARKER', '')
-          kept, dropped = [], []
+          BADGE = {'important': '🔴 **Important**',
+                   'nit': '🟡 **Nit**',
+                   'pre_existing': '🟣 **Pre-existing**'}
+
+          def norm_sev(s):
+              s = str(s or '').strip().lower().replace('-', '_').replace(' ', '_')
+              return s if s in BADGE else 'nit'
+
+          counts = {'important': 0, 'nit': 0, 'pre_existing': 0}
+          kept, dropped, overflow, seen = [], [], [], set()
           for c in comments:
               p, body = str(c.get('path', '')).strip(), str(c.get('body', '')).strip()
+              sev = norm_sev(c.get('severity'))
+              conf = str(c.get('confidence', 'medium')).strip().lower()
               try: ln = int(c.get('line'))
               except (TypeError, ValueError): ln = None
-              if p in valid and ln in valid[p] and body:
+              if not body or conf == 'low':                 # confidence filter
+                  continue
+              key = (p, ln, body[:80])
+              if key in seen:                               # dedup
+                  continue
+              seen.add(key)
+              if p in valid and ln in valid[p]:
+                  if sev == 'nit' and counts['nit'] >= 5:    # nit budget
+                      overflow.append((p, ln, body)); continue
+                  counts[sev] += 1
                   kept.append({'path': p, 'line': ln, 'side': 'RIGHT',
-                               'body': f'{body}\n\n{MARKER}'})
+                               'body': f'{BADGE[sev]} — {body}\n\n{MARKER}'})
               else:
-                  dropped.append(c)
+                  dropped.append((p, ln, body))              # unanchorable -> summary
 
-          # Findings we couldn't anchor still surface, appended to the summary.
-          appendix = ''
+          # Deterministic merge gate: any Important finding forces request_changes.
+          if counts['important'] > 0:
+              final = 'request_changes'
+          elif verdict == 'approve':
+              final = 'approve'
+          else:
+              final = 'comment'
+          EVENT = {'approve': 'APPROVE', 'request_changes': 'REQUEST_CHANGES',
+                   'comment': 'COMMENT'}[final]
+          gate = 'fail' if final == 'request_changes' else 'pass'
+          header = {'approve': '✅ Approve', 'request_changes': '🔴 Changes requested',
+                    'comment': '💬 Comment'}[final]
+
+          rows = []
           if dropped:
-              rows = ['', '**Notes that could not be anchored to a diff line:**']
-              for c in dropped:
-                  loc = f"`{c.get('path','?')}`" + (f" L{c.get('line')}" if c.get('line') else '')
-                  rows.append(f"- {loc}: {str(c.get('body','')).strip()}")
-              appendix = '\n'.join(rows)
+              rows += ['', '**Notes not anchored to a diff line:**']
+              rows += [f"- `{p or '?'}`" + (f" L{ln}" if ln else '') + f": {b}"
+                       for (p, ln, b) in dropped]
+          if overflow:
+              rows += ['', '**Additional nits:**']
+              rows += [f"- `{p}` L{ln}: {b}" for (p, ln, b) in overflow]
+          appendix = '\n'.join(rows)
 
-          body = f"{MARKER}\n## 🤖 Claude review\n\n{summary or '(no summary)'}\n{appendix}\n"
-          json.dump({'commit_id': os.environ['COMMIT_ID'], 'event': 'COMMENT',
+          tally = (f"{counts['important']} important · {counts['nit']} nit · "
+                   f"{counts['pre_existing']} pre-existing")
+          body = (f"{MARKER}\n## 🤖 Claude review — {header}\n\n"
+                  f"{summary or '(no summary)'}\n\n_{tally}_\n{appendix}\n")
+          json.dump({'commit_id': os.environ['COMMIT_ID'], 'event': EVENT,
                      'body': body, 'comments': kept}, open('payload.json', 'w'))
-          print(f"{len(kept)} inline comment(s), {len(dropped)} dropped")
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f"gate={gate}\n")
+              f.write(f"event={EVENT}\n")
+              f.write(f"important={counts['important']}\n")
+          print(f"verdict={final} | {tally} | {len(kept)} inline, "
+                f"{len(dropped)} unanchored, {len(overflow)} overflow-nits")
           PY
 
       - name: Post inline review
@@ -233,3 +291,12 @@ jobs:
             jq -r '.body' payload.json > fallback.md
             gh pr comment "$PR_NUMBER" --body-file fallback.md
           fi
+
+      # Merge gate: fail the check when Claude found a blocking (Important) issue.
+      # Runs AFTER posting so the review is always visible first. Mark this job a
+      # required status check in branch protection to actually block the merge.
+      - name: Enforce verdict
+        if: steps.diff.outputs.has_changes == 'true' && steps.build.outputs.gate == 'fail'
+        run: |
+          echo "::error::Claude requested changes — ${{ steps.build.outputs.important }} Important finding(s). See the review comments."
+          exit 1
