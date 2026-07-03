@@ -234,18 +234,17 @@ jobs:
               else:
                   dropped.append((p, ln, body))              # unanchorable -> summary
 
-          # Deterministic merge gate: any Important finding forces request_changes.
+          # Advisory verdict only. The review is ALWAYS posted as a COMMENT — never
+          # APPROVE/REQUEST_CHANGES — so Claude can never block a merge to master.
           if counts['important'] > 0:
-              final = 'request_changes'
+              final = 'changes suggested'
           elif verdict == 'approve':
-              final = 'approve'
+              final = 'looks good'
           else:
-              final = 'comment'
-          EVENT = {'approve': 'APPROVE', 'request_changes': 'REQUEST_CHANGES',
-                   'comment': 'COMMENT'}[final]
-          gate = 'fail' if final == 'request_changes' else 'pass'
-          header = {'approve': '✅ Approve', 'request_changes': '🔴 Changes requested',
-                    'comment': '💬 Comment'}[final]
+              final = 'comments'
+          header = {'looks good': '✅ Looks good',
+                    'changes suggested': '🔴 Changes suggested (advisory)',
+                    'comments': '💬 Comments'}[final]
 
           rows = []
           if dropped:
@@ -261,12 +260,8 @@ jobs:
                    f"{counts['pre_existing']} pre-existing")
           body = (f"{MARKER}\n## 🤖 Claude review — {header}\n\n"
                   f"{summary or '(no summary)'}\n\n_{tally}_\n{appendix}\n")
-          json.dump({'commit_id': os.environ['COMMIT_ID'], 'event': EVENT,
+          json.dump({'commit_id': os.environ['COMMIT_ID'], 'event': 'COMMENT',
                      'body': body, 'comments': kept}, open('payload.json', 'w'))
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-              f.write(f"gate={gate}\n")
-              f.write(f"event={EVENT}\n")
-              f.write(f"important={counts['important']}\n")
           print(f"verdict={final} | {tally} | {len(kept)} inline, "
                 f"{len(dropped)} unanchored, {len(overflow)} overflow-nits")
           PY
@@ -291,12 +286,3 @@ jobs:
             jq -r '.body' payload.json > fallback.md
             gh pr comment "$PR_NUMBER" --body-file fallback.md
           fi
-
-      # Merge gate: fail the check when Claude found a blocking (Important) issue.
-      # Runs AFTER posting so the review is always visible first. Mark this job a
-      # required status check in branch protection to actually block the merge.
-      - name: Enforce verdict
-        if: steps.diff.outputs.has_changes == 'true' && steps.build.outputs.gate == 'fail'
-        run: |
-          echo "::error::Claude requested changes — ${{ steps.build.outputs.important }} Important finding(s). See the review comments."
-          exit 1
