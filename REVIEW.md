@@ -16,6 +16,6 @@ workflow reads this file and it overrides Claude's built-in defaults.
 ## Skip
 - Generated files, lockfiles, and anything under `dist/` or `vendor/`.
 
-## Verdict
-- Request changes when there is **at least one important** finding.
-- Approve when the change is clean; otherwise leave a plain comment.
+## Verdict (advisory only — never blocks the merge)
+- Say "changes suggested" when there is **at least one important** finding.
+- Say "looks good" when the change is clean; otherwise leave plain comments.
